@@ -1007,6 +1007,7 @@ def simulate_batch(inputs: list[dict], seeds: list[int], cands: list[dict], fixe
     model = "zoh2" if servo2 else fixed.get("servo_model", "zoh1")
     legacy = fixed.get("timing") == "legacy"          # 기존 앱 재현용: 관절각[k+1]과 선박각[k]를 짝지어 기록
     D = int(fixed.get("delay_steps", 0))               # 센서→구동 지연(샘플)
+    DB = float(fixed.get("deadband", 0.0))             # 서보 불감대(°), 0이면 끔
     a_zoh = np.exp(-CONTROL_DT / tau)                  # 1차 서보 정확 이산화 a = e^(−dt/τ)
     if servo2:  # 후보별 τ 변형(안정성 검사)은 2차 모델에서 고유진동수를 τ에 반비례해 바꾼다
         wn_c = float(fixed["wn"]) * (float(fixed["tau"]) / tau)
@@ -1020,7 +1021,7 @@ def simulate_batch(inputs: list[dict], seeds: list[int], cands: list[dict], fixe
     shape = (2, C, W)
     base_est = np.broadcast_to(init[:, None, :], shape).copy()
     plate_est = base_est.copy()
-    joint = np.zeros(shape); jrate = np.zeros(shape); jvel = np.zeros(shape); u_prev = np.zeros(shape)
+    joint = np.zeros(shape); jrate = np.zeros(shape); jvel = np.zeros(shape); u_prev = np.zeros(shape); u_held = np.zeros(shape)
     qbuf = np.zeros((D,) + shape) if D > 0 else None; qpos = 0
     bb = bias[:, 0][:, None, :]; pb = bias[:, 1][:, None, :]
     bh_b = np.zeros(shape); bh_p = np.zeros(shape)      # 바이어스 추정값 b̂ (하부, 상판)
@@ -1052,6 +1053,8 @@ def simulate_batch(inputs: list[dict], seeds: list[int], cands: list[dict], fixe
             u = qbuf[qpos].copy(); qbuf[qpos] = cmd; qpos = (qpos + 1) % D
         else:
             u = cmd
+        if DB > 0:                                         # B10 서보 불감대 (verified_sim.step 과 같은 식)
+            u = np.where(np.abs(u - u_held) <= DB, u_held, u); u_held = u
         if servo2:
             new_joint = s11*joint + s12*jvel + sb1*u
             jvel = s21*joint + s22*jvel + sb2*u
@@ -1073,7 +1076,7 @@ def simulate_batch(inputs: list[dict], seeds: list[int], cands: list[dict], fixe
         m = vk[None, None, :]
         ss += np.where(m, plate*plate, 0.0)
         np.maximum(mx, np.where(m, np.abs(plate), 0.0), out=mx)
-        sat += ((np.abs(joint) >= limit*0.999).any(axis=0) & vk[None, :])
+        sat += ((np.abs(joint) >= (limit - DB)*0.999).any(axis=0) & vk[None, :])   # 불감대만큼 못 미친 채 멈춘 것도 포화로 센다
         jsum += np.where(m, joint, 0.0); jss += np.where(m, joint*joint, 0.0)
         jr_ss += np.where(m, jrate*jrate, 0.0); ja_ss += np.where(m, jacc*jacc, 0.0)
         hy = b0*joint + b1*hx1 + b2*hx2 - a1*hy1 - a2*hy2
@@ -1797,6 +1800,24 @@ def real_limit_by_wmo(items: list, params: dict, fixed: dict, warmup_s: float = 
     return pd.DataFrame(rows)
 
 
+def real_limit_by_day(items: list, params: dict, fixed: dict, warmup_s: float = None) -> pd.DataFrame:
+    """실측 관찰 구간을 날짜별로 묶어 평가한다. 파랑 자료가 없는 구간(WMO 미정)도 포함한다."""
+    warmup_s = LIMIT_WARMUP_S if warmup_s is None else float(warmup_s)
+    rows = []
+    for day in sorted({it["date"] for it in items}):
+        its = [it for it in items if it["date"] == day]
+        inp, sd, own = prepare_inputs(its, 1)
+        m = simulate_batch(inp, sd, [params], fixed, keep_p95=False, warmup_s=warmup_s)
+        ship = np.array([tilt_rms_after(x, warmup_s) for x in inp]); plate = np.hypot(m["roll_rms"][0], m["pitch_rms"][0])
+        hs = [i_["Hs"] for i_ in its if i_.get("wave_ok")]
+        rows.append({"날짜": day, "관찰 구간 수": len(its), "파고 Hs(m)": (f"{min(hs):.2f}~{max(hs):.2f}" if hs else "자료 없음"),
+                     "선박 기울기 RMS(°)": float(ship.mean()), "선박 기울기 RMS 최대 구간(°)": float(ship.max()),
+                     "상판 기울기 RMS(°)": float(plate.mean()), "상판 RMS 최악 관찰 구간(°)": float(plate.max()),
+                     "상판 최대(°)": float(np.max(np.maximum(m["roll_max"][0], m["pitch_max"][0]))),
+                     "서보 포화율(%)": float(100*np.max(m["saturation"][0])), "리밋사이클": bool(np.max(m["lc"][0]) > 0)})
+    return pd.DataFrame(rows)
+
+
 def judge(df: pd.DataFrame, rms_lim: float, max_lim: float, sat_lim: float, rms_col: str = "상판 기울기 RMS(°)") -> pd.DataFrame:
     df = df.copy()
     why = []
@@ -1929,7 +1950,7 @@ def consistency_check(segment: pd.DataFrame, params: dict, fixed: dict, seed: in
          "tau": fixed["tau"], "rate": float(fixed["rate"]), "limit": fixed["limit"],
          "gyro_noise": fixed["gyro_noise"], "gyro_bias": fixed["gyro_bias"], "acc_noise": fixed["acc_noise"],
          "servo2": bool(fixed.get("servo2", False)), "wn": fixed.get("wn", 0.0), "zeta": fixed.get("zeta", 0.0), "servo_model": fixed.get("servo_model", "zoh1"), "delay_steps": int(fixed.get("delay_steps", 0)), "timing": fixed.get("timing", "consistent"),
-         "ki": float(params.get("ki", fixed.get("ki", 0.0)))}
+         "ki": float(params.get("ki", fixed.get("ki", 0.0))), "deadband": float(fixed.get("deadband", 0.0))}
     rows = []
     while sim["t"] < duration:
         motion = actual_motion_at(sim["t"], seg)
@@ -2133,7 +2154,7 @@ st.markdown("""
 """,unsafe_allow_html=True)
 st.markdown("#### 🌊 선박 2축(롤·피치) 수평유지 시뮬레이터")
 st.caption("가상 파도 시험 + Akademik Tryoshnikov 전체 항해 기록 자동 재생 + 제어 파라미터 자동 최적화")
-st.caption("빌드 버전: V3-VERIFIED-ENGINE · 계산식 = verified_sim.py (verify_engine.py 56/56 통과) · 2026-11-27")
+st.caption("빌드 버전: V3-VERIFIED-ENGINE · 계산식 = verified_sim.py (verify_engine.py 63/63 통과) · 2026-11-27")
 
 # Apply saved optimizer values before creating keyed widgets.
 if st.session_state.get("apply_best_on_next_run"):
@@ -2157,16 +2178,19 @@ HW_PRESETS={  # 다음 학기 부품 데이터시트 기반 (근거는 앱 '계�
     "MPU-9250 + DS51150":   dict(gyro_noise=0.1,gyro_bias=0.3,acc_noise=0.2)}
 def _apply_hw(name):
     v=HW_PRESETS[name]
-    st.session_state.update({"fixed_tau":0.10,"fixed_rate":230,"fixed_limit":15.0,"sensor_gyro_noise":v["gyro_noise"],
+    st.session_state.update({"fixed_tau":0.10,"fixed_rate":230,"fixed_limit":15.0,"fixed_deadband":0.27,"sensor_gyro_noise":v["gyro_noise"],
                              "sensor_gyro_bias":v["gyro_bias"],"sensor_acc_noise":v["acc_noise"],"sensor_acc_disturb":1.0,
                              "servo_choice":"1차 지연 (정확 이산화)","delay_ms":20})
 with sb.expander("서보 및 센서 고정 조건",expanded=False):
-    st.caption("부품 프리셋 (서보 DS51150 12V: 230°/s·±15°·τ 0.10 s, 지연 20 ms, 가속도 오염 1°)")
+    st.caption("부품 프리셋 (서보 DS51150 12V 180°형: 230°/s·±15°·τ 0.10 s·불감대 0.27°, 지연 20 ms)")
     st.button("MPU-9250(GY-9250) + DS51150 값으로 되돌리기",on_click=_apply_hw,args=("MPU-9250 + DS51150",),key="btn_hw_mpu",width="stretch",
               help="자이로 노이즈 0.1°/s · 바이어스 0.3°/s(ZRO 온도 변화 ±30°/s/125°C ≈ ±0.24°/s/°C, 켠 뒤 약 1°C 변화 가정) · 가속도계 0.2°")
     tau=st.slider("서보 응답 시간상수 τ(s)",0.02,0.4,0.10,0.01,key="fixed_tau")
     rate=st.slider("서보 최대 각속도(°/s)",50,600,230,10,key="fixed_rate",help="기본값 = DS51150 12V (0.21 s/60° 무부하 → 부하 80% 가정)")
     limit=st.slider("서보 회전 한계(±°)",5.0,30.0,15.0,1.0,key="fixed_limit")
+    deadband=st.slider("서보 불감대(°)",0.0,1.0,0.27,0.01,key="fixed_deadband",
+                       help="새 명령이 직전 명령과 이 값 이하로만 다르면 서보가 안 움직입니다. 기본값 = DS51150 180°형 판매처 사양 3 µs × 180°/2000 µs = 0.27° "
+                            "(공식 데이터시트·실측으로 확정 필요). 0이면 끔. 기어 유격(백래시)은 포함하지 않습니다.")
     gyro_noise=st.slider("가상 자이로 노이즈(°/s)",0.0,2.0,0.1,0.01,key="sensor_gyro_noise",help="기본값 = MPU-9250 Total RMS Noise 0.1 º/s-rms")
     gyro_bias=st.slider("가상 자이로 바이어스(°/s)",0.0,2.0,0.3,0.01,key="sensor_gyro_bias",
                         help="켤 때 정지 보정을 한 뒤에도 남는 바이어스(주로 온도 변화 × 온도계수). 데이터시트의 ZRO 온도계수로 정합니다.")
@@ -2184,7 +2208,7 @@ with sb.expander("서보 및 센서 고정 조건",expanded=False):
 SERVO={"servo2":bool(servo2),"wn":2*math.pi*float(servo_fn),"zeta":float(servo_zeta),
        "servo_model":"zoh2" if servo2 else ("euler1" if legacy_mode else "zoh1"),
        "delay_steps":0 if legacy_mode else int(round(delay_ms/1000/CONTROL_DT)),
-       "timing":"legacy" if legacy_mode else "consistent"}
+       "timing":"legacy" if legacy_mode else "consistent","deadband":float(deadband)}
 sb.caption("센서 오차는 원본 ACE INS에서 직접 측정한 값이 아니라 시뮬레이터 가정값입니다.")
 
 # Adjustable control params; can be filled by optimizer callback.
@@ -2579,8 +2603,9 @@ with st.expander("📐 계산식 출처와 자체 검증 (발표·질의응답�
 | 1차 서보 | j[k+1] = a·j[k] + (1−a)·u[k], a = e^(−dt/τ) | UW ME547 **슬라이드 9** (ZOH 이산화), 시정수 63.2% |
 | 2차 서보 | j'' = ωn²(u − j) − 2ζωn·j' (정확 이산화) | Toronto Metropolitan 교재 **7.2.1절 식 7-7, 7-10** |
 | 지연 | u[k] = cmd[k − n] | 12-20쪽 'Difficulties with Feedforward' (지연이 있으면 이상적 보상 불가) |
+| 서보 불감대 | 명령 변화가 불감대 이하면 무시 (u_eff 유지) | DS51150 판매처 사양 3 µs → 180°형 0.27° (실측으로 확정 필요). 성질은 V16에서 검산 |
 """)
-    st.caption("원문 캡처는 수식_출처_원문캡처.pdf, 전체 시험(56개)은 verify_engine.py 를 실행하면 됩니다. "
+    st.caption("원문 캡처는 수식_출처_원문캡처.pdf, 전체 시험(63개)은 verify_engine.py 를 실행하면 됩니다. "
                "이 식들로 확인되는 것은 '시뮬레이션이 근거 있는 식을 맞게 계산한다'까지이고, 실제 장치와의 일치는 실측 비교가 필요합니다.")
     if st.button("지금 설정으로 자체 검증 실행",key="run_self_test"):
         cur={"ff":ff,"kp":kp,"kd":kd,"alpha":alpha,"tau":tau,"wn":2*math.pi*float(servo_fn),"zeta":float(servo_zeta),
@@ -2832,6 +2857,37 @@ with st.expander("🌊 WMO 단계별 보정 한계 — 우리 장치는 몇 단�
                 ff_.update_layout(height=300,margin=dict(l=10,r=10,t=30,b=10),xaxis_type="log",yaxis_type="log",xaxis_title="Hs(m)",yaxis_title="선박 기울기 RMS(°)",
                                   title=dict(text="실측: 파고와 선박 흔들림의 관계 (가상 모델 보정에 사용)",font=dict(size=13)),legend=dict(orientation="h",y=-0.25))
                 st.plotly_chart(ff_,width="stretch",key="fit_fig")
+
+    st.markdown("#### ③ R/V Gunnerus 실측 (소형 연구선 36 m, 2023-10-30~11-03, 노르웨이 올레순 연안)")
+    try:
+        import gunnerus_data as _gd
+        _gun_ok = _gd.available()
+    except Exception as _e:
+        _gun_ok = False
+    if not _gun_ok:
+        st.info("data/gunnerus/ 폴더에 Gunnerus 자료(gunnerus_1hz.csv.gz, buoy_wave_params_trial.csv)가 없습니다.")
+    else:
+        @st.cache_resource(show_spinner=False)
+        def _gunnerus_pack():
+            return _gd.make_gunnerus_pack(classify_sea_state)
+        if st.button("Gunnerus 실측 한계 분석 실행",key="run_limit_gun"):
+            with st.spinner("Gunnerus 1 Hz 기록을 4분 관찰 구간으로 나눠 평가 중…"):
+                _gp=_gunnerus_pack()
+                _gfx=dict(lim_fixed,accel_disturb=float(accel_disturb))
+                st.session_state["lim_gun"]=real_limit_by_wmo(_gp["items"],lim_params,_gfx)
+                st.session_state["lim_gun_day"]=real_limit_by_day(_gp["items"],lim_params,_gfx)
+                st.session_state["lim_gun_info"]=(_gp["n_windows"],_gp["n_wave"],_gd.roll_period())
+        if st.session_state.get("lim_gun_day") is not None:
+            _nw,_nwave,_tr=st.session_state["lim_gun_info"]
+            st.markdown(f"관찰 구간 {_nw}개 (부이 파고가 붙은 구간 {_nwave}개) · 항해 중 롤 스펙트럼 첨두 주기 **{_tr:.1f} s**")
+            if len(st.session_state["lim_gun"]):
+                st.markdown("**WMO 단계별** (가장 가까운 E39 부이의 Hm0를 Hs로 사용, 20 km·15분 이내만)")
+                st.dataframe(judge(st.session_state["lim_gun"],crit_rms,crit_max,crit_sat),hide_index=True,width="stretch")
+            st.markdown("**날짜별** (부이 자료가 없는 11월 1일·3일 구간 포함)")
+            st.dataframe(judge(st.session_state["lim_gun_day"],crit_rms,crit_max,crit_sat),hide_index=True,width="stretch")
+            st.caption("자료: R/V Gunnerus Open Data Set (shiplab/gunnerus, Polarkonsult·NTNU, CC BY-NC 4.0) · 파고: MET Norway E39 부이 (NLOD/CC BY 3.0 NO, TMR12-Sea-trial 경유) · "
+                       "1 Hz 기록에서 같은 값이 반복된 칸은 빼고 3차 스플라인으로 0.1 s 간격으로 바꾼 뒤 구간 평균(정적 경사)을 뺌 · 가속도 자료가 없어 가속도 오염은 사이드바 값만 적용 · "
+                       f"처음 {LIMIT_WARMUP_S:.0f}초는 판정에서 뺌 · 부이 파고는 0.2~0.7 m뿐이라 WMO 2~3단계만 판정 가능")
 
 # -----------------------------------------------------------------------------
 # Auto tuner UI (available in actual mode only)

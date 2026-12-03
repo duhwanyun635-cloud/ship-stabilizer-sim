@@ -335,6 +335,31 @@ if len(sys.argv) > 1:
     legacy_check(sys.argv[1])
 
 
+# V16 서보 불감대 (verified_sim B10). 끄면(deadband=0) 이전 엔진과 같다는 것은 V1~V15가 그대로 통과하는 것으로 확인.
+print("-" * 78)
+_db = 0.27
+#  (a) 불감대보다 작은 명령에는 안 움직이고, 큰 명령은 그대로 따라간다 (정지한 배, 노이즈 없음, FF만)
+for tilt, expect in ((0.20, 0.0), (0.30, -0.30)):
+    p = ideal(servo_model="zoh1", delay_steps=0, kp=0.0, kd=0.0, alpha=0.9, deadband=_db); st = vs.new_state((tilt, 0))
+    for k in range(int(20/DT)):
+        vs.step(st, {"roll": tilt, "pitch": 0, "roll_rate": 0, "pitch_rate": 0}, p, True, 0.0)
+    report(f"V16 불감대 {_db}°: 선박 기울기 {tilt}° → 관절각 {expect}°", abs(st["roll"]["joint"]-expect) < 1e-9,
+           f"관절각 {st['roll']['joint']:.9f}°")
+#  (b) 닫힌루프(지연 1, 바이어스 추정 포함)에서 항상 |명령 − 서보가 붙잡은 명령| ≤ 불감대, 붙잡은 명령은 불감대보다 크게만 바뀐다
+p = ideal(servo_model="zoh1", delay_steps=1, alpha=0.998, ki=0.005, deadband=_db); st = vs.new_state((0, 0), 3)
+_gap = 0.0; _minjump = 1e9; _held = 0.0; _prevcmd = 0.0
+for k in range(int(300/DT)):
+    t_ = k*DT; w_ = 2*math.pi*0.08
+    r = vs.step(st, {"roll": 6*math.sin(w_*t_), "pitch": 0, "roll_rate": 6*w_*math.cos(w_*t_), "pitch_rate": 0}, p, True, 0.0)
+    h = st["roll"]["u_held"]
+    _gap = max(_gap, abs(_prevcmd - h))            # 지연 1샘플: 서보에 들어간 명령은 직전 스텝의 cmd
+    if h != _held:
+        _minjump = min(_minjump, abs(h - _held)); _held = h
+    _prevcmd = r["cmd_roll"]
+report("V16 불감대 성질: |명령 − 붙잡은 명령| ≤ 불감대, 바뀔 때는 불감대보다 크게", _gap <= _db + 1e-12 and _minjump > _db,
+       f"최대 간격 {_gap:.6f}° (≤ {_db}), 가장 작은 변화 {_minjump:.6f}° (> {_db})")
+
+
 def batch_check(app_path):
     import os, types
     import pandas as pd
@@ -377,6 +402,25 @@ def batch_check(app_path):
         d = float(r["차이(%)"].max())
         report(f"V14 새 앱 튜닝 루프 = 실시간 루프 ({name}, α 0.998)", d < 1e-6,
                f"RMS비 {r['튜닝 평가 RMS비'].iloc[0]:.6f} vs {r['실시간 RMS비'].iloc[0]:.6f}, 차이 {d:.1e}%")
+    # V16 불감대: 문턱(불연속) 요소라 10⁻¹⁶ 수준의 반올림 차이가 수십 초 뒤 문턱 판단 시점을 바꾼다(초기값 민감성).
+    #   그래서 (a) 같은 입력 배열로 처음 20초는 완전히 같은지, (b) 240초 전체 RMS는 통계적으로 같은지(1% 이내) 두 가지로 본다.
+    inp = ns["window_inputs"](seg.assign(roll_rate=np.gradient(seg["ship_roll"], t), pitch_rate=np.gradient(seg["ship_pitch"], t)))
+    cut_ = lambda n: {k: (v[..., :n] if isinstance(v, np.ndarray) else v) for k, v in inp.items()}
+    for name, kw in [("1차 ZOH, 지연 1, kᵢ 0.005, 불감대 0.27°", dict(servo2=False, servo_model="zoh1", delay_steps=1, ki=0.005, deadband=0.27)),
+                     ("2차, 지연 2, 불감대 0.5°", dict(servo2=True, servo_model="zoh2", delay_steps=2, deadband=0.5))]:
+        fx = dict(base, accel_disturb=0.0, **kw); pp = dict(prm, alpha=0.998)
+        sim = ns["new_sim_state"]((inp["ship"][0, 0], inp["ship"][1, 0]), seed=77); rows = []
+        for k in range(inp["t"].size):
+            rows.append(ns["control_step"](sim, {"roll": inp["ship"][0, k], "pitch": inp["ship"][1, k], "roll_rate": inp["rate"][0, k],
+                                                 "pitch_rate": inp["rate"][1, k]}, dict(pp, **fx), True, 0.0, DT))
+        live = pd.DataFrame(rows)
+        def gap(n):
+            m = ns["simulate_batch"]([cut_(n)], [77], [pp], fx)
+            return max(abs(m[f"{a}_rms"][0, 0] - float(np.sqrt(np.mean(live[f"plate_{a}"].to_numpy()[:n]**2))))
+                       / float(np.sqrt(np.mean(live[f"plate_{a}"].to_numpy()[:n]**2))) for a in ("roll", "pitch"))
+        g20, gall = gap(1000), gap(inp["t"].size)
+        report(f"V16 새 앱 튜닝 루프 = 실시간 루프 ({name}): 처음 20초 완전 일치", g20 < 1e-9, f"상판 RMS 상대 차이 {g20:.1e}")
+        report(f"V16 새 앱 튜닝 루프 ≈ 실시간 루프 ({name}): 240초 RMS 1% 이내", gall < 1e-2, f"상판 RMS 상대 차이 {gall:.1e} (반올림 차이가 문턱에서 커진 것)")
 
 
 if len(sys.argv) > 2:

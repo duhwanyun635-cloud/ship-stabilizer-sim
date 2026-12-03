@@ -57,6 +57,13 @@ verified_sim.py — 검증 가능한 식만으로 만든 2축(롤·피치) 상�
                                      b̂[k] = b̂[k−1] − ki·(θ_acc[k] − θ̂[k])·dt
      D항과 이상적 FF에도 보정된 각속도 ω_c 를 쓴다. 상수 바이어스의 정상 오차 → 0 (V14에서 검산).
 
+  B10 서보 불감대 (deadband > 0 일 때만; 0 이면 이전과 완전히 같음)
+     PWM 서보는 펄스 폭 변화가 불감대(dead band) 이하면 움직이지 않는다.
+     u_eff[k] = u_eff[k−1]  if |u[k] − u_eff[k−1]| ≤ deadband,  else u[k]
+     각도 환산: deadband(°) = 불감대(µs) × 동작각(°) / 펄스 범위(µs).
+     DS51150 180°형: 3 µs × 180° / 2000 µs = 0.27° (판매처 사양표 값 — 공식 데이터시트·실측으로 확정 필요)
+     성질: |u − u_eff| ≤ deadband 가 항상 성립 (V16에서 검산). 기어 유격(백래시)은 넣지 않았다.
+
   B7 성능 지표       RMS비 = RMS(상판각) / RMS(선박각)   (축별, 분모 하한 0.1°) — 기존 앱과 동일 정의
 
 이 엔진에 넣지 않은 것 (근거가 약해서 뺐음)
@@ -78,6 +85,7 @@ DEFAULTS = dict(
     gyro_noise=0.0, gyro_bias=0.0, acc_noise=0.0,     # 센서 (데이터시트·Allan 분산으로 확정)
     servo_model="zoh1", wn=2*math.pi*3.0, zeta=0.3,   # 서보 모델
     delay_steps=0,                                    # 센서→구동 지연(샘플)
+    deadband=0.0,                                     # 서보 불감대(°), 0이면 끔 (B10)
     ff_mode="static",                                 # "static": F_v=Kff, "ideal": F_v=Kff·(1+τs)
     timing="consistent",                              # 기록 시점 (아래 B8 참고)
     ki=0.0,                                           # 자이로 바이어스 추정 이득 (B9, 0이면 끔)
@@ -196,6 +204,13 @@ def step(state, motion, p, controller_on=True, accel_disturb=0.0, dt=CONTROL_DT)
             u = s["queue"].pop(0) if len(s["queue"]) > d else 0.0
         else:
             u = cmd
+        # B10 서보 불감대: 새 명령이 서보가 붙잡고 있는 명령과 deadband 이하로만 다르면 무시한다 (0이면 끔)
+        db = float(p.get("deadband", 0.0))
+        if db > 0:
+            held = s.get("u_held", 0.0)
+            if abs(u - held) <= db:
+                u = held
+            s["u_held"] = u
         # B3 서보
         j0 = s["joint"]
         if model == "zoh2":
