@@ -1,0 +1,9 @@
+R/V Gunnerus 실측 자료 (2023년 10월 30일 ~ 11월 3일)
+
+gunnerus_1hz.csv.gz  (virtual/data/replay-2023-*-1hz.json 에서 롤·피치·속도·위치만 뽑아 합친 파일)
+  출처: R/V Gunnerus Open Data Set, https://github.com/shiplab/gunnerus (Polarkonsult · NTNU)
+  라이선스: CC BY-NC 4.0 (비상업 사용 가능) - LICENSE_gunnerus.txt 참고
+
+buoy_wave_params_trial.csv
+  출처: https://github.com/WilliamBoland1/TMR12-Sea-trial (data/raw/buoys/)
+  원자료: 노르웨이 기상청(MET Norway) E39 파랑 부이, NLOD / CC BY 3.0 NO
