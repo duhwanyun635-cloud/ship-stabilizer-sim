@@ -2051,9 +2051,9 @@ def hull_for(length: float, breadth: float):
 
 SHIPS = {
     "Akademik Tryoshnikov (항해 데이터 선박)": dict(SHIP),
-    "한나라호 (한국해양대 실습선 · 최소 선박 기준)": {"name": "한나라호 HANNARA", "length": 133.0, "breadth": 19.4,
-                                         "displacement": None, "draft": None, "gross_tonnage": 9196,
-                                         "source": "VesselFinder IMO 9807279 (전장 133.0 m, 폭 19.4 m, 총톤수 9196)"},
+    "R/V Gunnerus (NTNU 소형 연구선 36 m)": {"name": "R/V Gunnerus", "length": 36.25, "breadth": 9.60,
+                                         "displacement": None, "draft": 2.50,
+                                         "source": "shiplab/gunnerus Main particulars (전장 36.25 m, 수선간장 33.90 m, 폭 9.60 m, 흘수 2.50 m)"},
 }
 HULL = hull_for(SHIP["length"], SHIP["breadth"])
 
@@ -2071,7 +2071,7 @@ def scene_figure(row, actual_mode, comps=None, direction=0.0, controller_on=True
     Rs=rotation(float(row["ship_roll"]),float(row["ship_pitch"]))
     lift=np.array([0,0,float(row.get("heave",0.0))])
     tf=lambda vertices:(Rs@vertices.T).T+lift
-    fig.add_trace(mesh(tf(V),I,J,K,"#123f70","Akademik Tryoshnikov 선체"))
+    fig.add_trace(mesh(tf(V),I,J,K,"#123f70",f"{SHIP['name'].replace('R/V ','')} 선체"))
     sx=SHIP["length"]/133.53; sy=SHIP["breadth"]/23.25          # 선박 크기에 맞춰 상부 구조물·짐벌 위치를 비례 배치
     structures=[box(39*sx,0,3.1,20*sx,12*sy,3.6),box(42*sx,0,6.1,10*sx,9*sy,2.5),box(31*sx,0,5.5,2,2,6),box(31*sx,0,8.8,5*sy,0.6,0.4)]
     for idx,(v,i,j,k) in enumerate(structures): fig.add_trace(mesh(tf(v),i,j,k,"#f1f1e9","상부 구조물",legend=idx==0))
@@ -2214,14 +2214,15 @@ sb.caption("센서 오차는 원본 ACE INS에서 직접 측정한 값이 아니
 # Adjustable control params; can be filled by optimizer callback.
 sb.header("선박")
 _ship_choice=sb.selectbox("선박 (3D 표시·제원)",list(SHIPS.keys())+["직접 입력"],index=0,key="ship_choice",
-                          help="선박 크기는 3D 그림과 제원 표시에만 쓰입니다. 흔들림 크기는 Akademik 실측(또는 그 회귀식)을 씁니다. "
-                               "한나라호(133.0m)와 Akademik(133.5m)은 길이가 거의 같아 실측을 최소 선박 기준으로 쓸 수 있습니다.")
+                          help="선박 크기는 3D 그림과 제원 표시에만 쓰입니다. 흔들림 계산은 Akademik 기준입니다. "
+                               "Gunnerus의 실제 흔들림 결과는 '🌊 WMO 단계별 보정 한계 → ③ R/V Gunnerus 실측'에서 봅니다.")
 if _ship_choice=="직접 입력":
     SHIP={"name":"사용자 입력 선박","length":float(sb.number_input("전장(m)",20.0,400.0,133.0,1.0,key="ship_len")),
           "breadth":float(sb.number_input("폭(m)",5.0,60.0,19.4,0.1,key="ship_beam")),"displacement":None,"draft":None}
 else:
     SHIP=dict(SHIPS[_ship_choice])
-sb.caption("선박 크기를 바꿔도 계산된 흔들림은 바뀌지 않습니다. 물리 기반 운동 모델은 Akademik 제원과 실측으로 맞춘 계수를 씁니다.")
+sb.caption("선박 크기를 바꿔도 계산된 흔들림은 바뀌지 않습니다. 물리 기반 운동 모델은 Akademik 제원과 실측으로 맞춘 계수를 씁니다. "
+           "Gunnerus 실측 결과는 가운데 '🌊 WMO 단계별 보정 한계'의 ③에 있습니다.")
 PHYS_TERMS=None
 _PD=phys.default_params()
 with sb.expander("선박 운동 물리 계수 (물리 기반 모델)",expanded=False):
