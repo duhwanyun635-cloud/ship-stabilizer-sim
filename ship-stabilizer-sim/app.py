@@ -494,6 +494,8 @@ def build_manifest(archive_path, progress_slot=None) -> list[dict]:
     src = archive_path if hasattr(archive_path, "read_daily") else ZipSource(archive_path)
     if src.kind == "compact":
         return src.index["manifest"]
+    if src.kind == "gunnerus":
+        return src.manifest()
     cache_sig = {"archive_size": src.path.stat().st_size, "archive_mtime": int(src.path.stat().st_mtime)}
     if MANIFEST_JSON.exists():
         try:
@@ -888,17 +890,19 @@ def make_tuning_windows(archive_path: Path, manifest: list[dict], wave_df: pd.Da
                 daily = src.read_daily(member)
             except ValueError:
                 continue
-            segments, _, _ = split_continuous(daily)
+            segments, med_dt, _ = split_continuous(daily)
+            rows_per_s = 1.0 / max(float(med_dt), 1e-3)          # Akademik 1 Hz, Gunnerus 4 Hz
+            w_rows = int(round(window_rows * rows_per_s)); min_rows = int(round(60 * rows_per_s))
             candidates = []
             for seg in segments:
                 n = len(seg)
-                if n < 60:
+                if n < min_rows:
                     continue
-                length = min(window_rows, n)
-                possible = sorted(set(int(x) for x in np.linspace(0, max(0, n - length), min(max_per_day, 3))))
+                length = min(w_rows, n)
+                possible = sorted(set(int(x) for x in np.linspace(0, max(0, n - length), min(max_per_day, max(3, n // max(length, 1))))))
                 for start_idx in possible:
                     window = seg.iloc[start_idx:start_idx + length].copy().reset_index(drop=True)
-                    if len(window) < 60:
+                    if len(window) < min_rows:
                         continue
                     elapsed = window["elapsed_s"].to_numpy(dtype=float)
                     window["roll_rate"] = np.gradient(window["ship_roll"].to_numpy(dtype=float), elapsed)
@@ -2153,7 +2157,7 @@ st.markdown("""
 </style>
 """,unsafe_allow_html=True)
 st.markdown("#### 🌊 선박 2축(롤·피치) 수평유지 시뮬레이터")
-st.caption("가상 파도 시험 + Akademik Tryoshnikov 전체 항해 기록 자동 재생 + 제어 파라미터 자동 최적화")
+st.caption("가상 파도 시험 + 실제 항해 기록 자동 재생 (Akademik Tryoshnikov · R/V Gunnerus) + 제어 파라미터 자동 최적화")
 st.caption("빌드 버전: V3-VERIFIED-ENGINE · 계산식 = verified_sim.py (verify_engine.py 63/63 통과) · 2026-11-27")
 
 # Apply saved optimizer values before creating keyed widgets.
@@ -2166,8 +2170,11 @@ if st.session_state.get("apply_best_on_next_run"):
 
 sb=st.sidebar
 sb.header("운용 모드")
-mode=sb.radio("데이터 입력 방식",["가상 파도 시뮬레이션","Akademik 전체 항해 데이터"],index=0,key="mode_select")
-actual_mode=(mode=="Akademik 전체 항해 데이터")
+mode=sb.radio("데이터 입력 방식",["가상 파도 시뮬레이션","Akademik 전체 항해 데이터","Gunnerus 실제 항해 데이터"],index=0,key="mode_select",
+              help="가상 파도: 사이드바 '선박'에서 고른 배의 운동방정식으로 파도를 만듭니다. "
+                   "항해 데이터: 그 배가 실제로 기록한 롤·피치를 그대로 재생합니다 (Akademik 2016~17 남극 일주 · Gunnerus 2023-10-30~11-03 노르웨이 연안).")
+actual_mode=(mode!="가상 파도 시뮬레이션")
+DATA_SHIP=("gunnerus" if mode.startswith("Gunnerus") else "akademik")
 
 # Persistent fixed/hardware + assumed sensor parameters
 sb.header("안정화 장치 모델")
@@ -2214,40 +2221,46 @@ sb.caption("센서 오차는 원본 ACE INS에서 직접 측정한 값이 아니
 # Adjustable control params; can be filled by optimizer callback.
 sb.header("선박")
 _ship_choice=sb.selectbox("선박 (3D 표시·제원)",list(SHIPS.keys())+["직접 입력"],index=0,key="ship_choice",
-                          help="선박 크기는 3D 그림과 제원 표시에만 쓰입니다. 흔들림 계산은 Akademik 기준입니다. "
-                               "Gunnerus의 실제 흔들림 결과는 '🌊 WMO 단계별 보정 한계 → ③ R/V Gunnerus 실측'에서 봅니다.")
+                          help="Akademik·Gunnerus를 고르면 3D 그림과 함께 가상 파도의 운동방정식(고유주기·감쇠)도 그 배로 바뀝니다. "
+                               "'직접 입력'은 그림 크기만 바뀌고 운동방정식은 Akademik 값을 씁니다. 항해 데이터 모드에서는 데이터의 배로 고정됩니다.")
 if _ship_choice=="직접 입력":
     SHIP={"name":"사용자 입력 선박","length":float(sb.number_input("전장(m)",20.0,400.0,133.0,1.0,key="ship_len")),
           "breadth":float(sb.number_input("폭(m)",5.0,60.0,19.4,0.1,key="ship_beam")),"displacement":None,"draft":None}
 else:
     SHIP=dict(SHIPS[_ship_choice])
-sb.caption("선박 크기를 바꿔도 계산된 흔들림은 바뀌지 않습니다. 물리 기반 운동 모델은 Akademik 제원과 실측으로 맞춘 계수를 씁니다. "
-           "Gunnerus 실측 결과는 가운데 '🌊 WMO 단계별 보정 한계'의 ③에 있습니다.")
+if actual_mode:   # 항해 데이터 모드: 그림·물리 모델을 데이터의 배로 맞춘다
+    SHIP=dict(SHIPS["R/V Gunnerus (NTNU 소형 연구선 36 m)"] if DATA_SHIP=="gunnerus" else SHIPS["Akademik Tryoshnikov (항해 데이터 선박)"])
+PHYS_SHIP=("gunnerus" if "Gunnerus" in SHIP["name"] else "akademik")
+_MEAS=phys.GUNNERUS_MEASURED if PHYS_SHIP=="gunnerus" else phys.AKADEMIK_MEASURED
+sb.caption((f"현재 선박: {SHIP['name']}" + (" (항해 데이터 모드라 고정)" if actual_mode else "")
+            + f" · 운동방정식: {'Gunnerus' if PHYS_SHIP=='gunnerus' else 'Akademik'} 제원과 실측 롤 주기 {_MEAS['roll_period_s']} s로 맞춘 계수"))
 PHYS_TERMS=None
-_PD=phys.default_params()
+_PD=phys.default_params(phys.GUNNERUS,phys.GUNNERUS_MEASURED) if PHYS_SHIP=="gunnerus" else phys.default_params()
+_SK="" if PHYS_SHIP=="akademik" else "_g"       # 배마다 슬라이더 값을 따로 기억
 with sb.expander("선박 운동 물리 계수 (물리 기반 모델)",expanded=False):
-    st.caption("[제원] AARI 공식값 · [실측] Akademik INS에서 계산 · [추정] 자료가 없어 가정한 값. 기본값으로 실측 롤 주기 13.5 s와 Hs별 롤·피치 RMS를 맞췄습니다.")
-    _pg1=st.slider("GM_T 횡메타센터 높이 (m) [실측 역산]",0.5,4.0,float(_PD["GM_T"]),0.01,key="phys_gm",
-                   help="실측 롤 주기 13.5 s를 IMO IS Code 2.3.4의 T=2CB/√GM 에 넣어 거꾸로 구한 값(약 1.70 m). 바꾸면 C44와 롤 고유주기가 바뀝니다.")
-    _pg2=st.slider("롤 감쇠비 ζ44 [실측 맞춤]",0.01,0.40,float(_PD["zeta44"]),0.01,key="phys_z44",
-                   help="Hs 구간별 실측 롤 RMS 중앙값에 맞춘 값(선속 10 kn, 파향 0~360° 평균 가정).")
-    _pg3=st.slider("피치 감쇠비 ζ55 [실측 맞춤]",0.02,0.80,float(_PD["zeta55"]),0.01,key="phys_z55")
-    _pg4=st.slider("롤 관성반경 kxx/B [추정]",0.25,0.50,float(_PD["kxx_B"]),0.01,key="phys_kxx",
-                   help="건조 관성만. 부가관성 A44는 롤 주기가 13.5 s가 되도록 자동으로 정해집니다(바꾸면 A44가 같이 바뀜).")
-    _pg5=st.slider("피치 관성반경 kyy/L [추정]",0.18,0.32,float(_PD["kyy_L"]),0.01,key="phys_kyy")
-    _pg6=st.slider("선속 U (knots) [추정]",0.0,16.0,float(_PD["U_kn"]),0.5,key="phys_U",
+    st.caption(("[제원] shiplab/gunnerus 공개 제원(배수량은 추정) · [실측] Gunnerus 1 Hz 로거에서 계산" if PHYS_SHIP=="gunnerus" else "[제원] AARI 공식값 · [실측] Akademik INS에서 계산")
+               + f" · [추정] 자료가 없어 가정한 값. 기본값으로 실측 롤 주기 {_MEAS['roll_period_s']} s와 Hs별 롤·피치 RMS를 맞췄습니다.")
+    _pg1=st.slider("GM_T 횡메타센터 높이 (m) [실측 역산]",0.5,4.0,float(_PD["GM_T"]),0.01,key="phys_gm"+_SK,
+                   help=f"실측 롤 주기 {_MEAS['roll_period_s']} s를 IMO IS Code 2.3.4의 T=2CB/√GM 에 넣어 거꾸로 구한 값(약 {_PD['GM_T']:.2f} m). 바꾸면 C44와 롤 고유주기가 바뀝니다.")
+    _pg2=st.slider("롤 감쇠비 ζ44 [실측 맞춤]",0.01,0.40,float(_PD["zeta44"]),0.01,key="phys_z44"+_SK,
+                   help=f"Hs 구간별 실측 롤 RMS 중앙값에 맞춘 값(선속 {_PD['U_kn']:g} kn, 파향 0~360° 평균 가정).")
+    _pg3=st.slider("피치 감쇠비 ζ55 [실측 맞춤]",0.02,0.80,float(_PD["zeta55"]),0.01,key="phys_z55"+_SK)
+    _pg4=st.slider("롤 관성반경 kxx/B [추정]",0.25,0.50,float(_PD["kxx_B"]),0.01,key="phys_kxx"+_SK,
+                   help=f"건조 관성만. 부가관성 A44는 롤 주기가 {_MEAS['roll_period_s']} s가 되도록 자동으로 정해집니다(바꾸면 A44가 같이 바뀜).")
+    _pg5=st.slider("피치 관성반경 kyy/L [추정]",0.18,0.32,float(_PD["kyy_L"]),0.01,key="phys_kyy"+_SK)
+    _pg6=st.slider("선속 U (knots) [추정]",0.0,16.0,float(_PD["U_kn"]),0.5,key="phys_U"+_SK,
                    help="만남 주파수 ωe = ω − kU·cosμ 에 들어갑니다. 0이면 정지 상태.")
-    _pg7=st.slider("IMU 설치 높이 h (m, 회전 중심 위) [추정]",0.0,15.0,float(_PD["imu_h"]),0.5,key="phys_h",
+    _pg7=st.slider("IMU 설치 높이 h (m, 회전 중심 위) [추정]",0.0,15.0,float(_PD["imu_h"]),0.5,key="phys_h"+_SK,
                    help="높을수록 회전 가속도 h·φ''가 가속도계에 더 크게 섞입니다(레버암 오염).")
     st.caption("민감도 시험용 배율 (1이 기준)")
     _pm1,_pm2,_pm3=st.columns(3)
-    _mI=_pm1.number_input("관성 ×",0.25,4.0,1.0,0.25,key="phys_mI")
-    _mC=_pm2.number_input("복원 ×",0.25,4.0,1.0,0.25,key="phys_mC")
-    _mB=_pm3.number_input("감쇠 ×",0.25,4.0,1.0,0.25,key="phys_mB")
+    _mI=_pm1.number_input("관성 ×",0.25,4.0,1.0,0.25,key="phys_mI"+_SK)
+    _mC=_pm2.number_input("복원 ×",0.25,4.0,1.0,0.25,key="phys_mC"+_SK)
+    _mB=_pm3.number_input("감쇠 ×",0.25,4.0,1.0,0.25,key="phys_mB"+_SK)
 PHYS_P=dict(_PD,GM_T=float(_pg1),zeta44=float(_pg2),zeta55=float(_pg3),kxx_B=float(_pg4),kyy_L=float(_pg5),
             U_kn=float(_pg6),imu_h=float(_pg7),mult_I=float(_mI),mult_C=float(_mC),mult_B=float(_mB))
 PHYS_CO=phys.coefficients(PHYS_P)
-sb.caption(f"물리 모델: 롤 고유주기 {PHYS_CO['T44']:.1f} s (실측 13.5 s) · 피치 {PHYS_CO['T55']:.1f} s · ζ44 {PHYS_CO['z44']:.2f} · ζ55 {PHYS_CO['z55']:.2f}")
+sb.caption(f"물리 모델: 롤 고유주기 {PHYS_CO['T44']:.1f} s (실측 {_MEAS['roll_period_s']} s) · 피치 {PHYS_CO['T55']:.1f} s · ζ44 {PHYS_CO['z44']:.2f} · ζ55 {PHYS_CO['z55']:.2f}")
 
 sb.header("제어 파라미터")
 with sb.expander("FF + PD + 상보필터",expanded=True):
@@ -2272,7 +2285,18 @@ controller_on=sb.toggle("보정 작동",value=True,key="controller_on")
 manifest=None; wave_df=None; archive_path=None; current_df=None; current_descriptor=None
 if actual_mode:
     use_compact=compact_available()
-    if use_compact:
+    if DATA_SHIP=="gunnerus":
+        try:
+            import gunnerus_data as _gdm
+            @st.cache_resource(show_spinner="Gunnerus 항해 기록 준비 중…")
+            def _gunnerus_source():
+                src_=_gdm.GunnerusSource(); return src_, src_.manifest(), src_.wave_df()
+            archive_path,manifest,wave_df=_gunnerus_source()
+        except Exception as exc:
+            st.error(f"Gunnerus 자료를 읽지 못했습니다 (data/gunnerus/): {type(exc).__name__}: {exc}"); st.stop()
+        st.success(f"R/V Gunnerus 실제 항해 기록(NUC 로거 1 Hz → 0.25 s 스플라인)을 사용합니다 · 2023-10-30~11-03 · "
+                   f"연속 재생 구간 {len(manifest):,}개 (부두 정박 구간 제외) · 부이 파랑 기록 {len(wave_df):,}개(1분 간격)")
+    elif use_compact:
         archive_path=CompactSource()
         manifest=build_manifest(archive_path)
         _wave_file=REPO_WAVE_CSV if REPO_WAVE_CSV.exists() else WAVE_CSV
@@ -2436,9 +2460,11 @@ with st.expander(f"선박 기준 · 데이터 출처 ({SHIP['name']}, 전장 {SH
   cols[4].metric("흘수",f"{SHIP['draft']:.1f} m" if SHIP.get("draft") else "-")
   if SHIP.get("source"): st.caption("제원 출처: "+SHIP["source"])
   if actual_mode:
-      st.info("실제 항해 모드: 선박 Roll/Pitch는 ACE INS 기록값입니다. IMU 측정·필터·서보·상판 응답은 캡스톤 장치의 수학적 모델이며 실제 하드웨어 측정값이 아닙니다.")
-      st.caption("INS: Thomas & Pina Estany (2020), Zenodo DOI 10.5281/zenodo.3733228, CC BY 4.0. 공개 원자료는 보정되지 않았고 품질검사도 수행되지 않았습니다.")
-      st.caption("Hs/Tp: Derkani et al. (2021), Zenodo DOI 10.5281/zenodo.4541564, CC BY 4.0. 선박 Heave 5분 구간과 RAO로 재구성한 해상상태 추정값입니다.")
+      st.info(f"실제 항해 모드: 선박 Roll/Pitch는 {'Gunnerus NUC 로거(Seapath MRU) 1 Hz' if DATA_SHIP=='gunnerus' else 'ACE INS'} 기록값입니다. IMU 측정·필터·서보·상판 응답은 캡스톤 장치의 수학적 모델이며 실제 하드웨어 측정값이 아닙니다.")
+      st.caption("Gunnerus: R/V Gunnerus Open Data Set (shiplab/gunnerus, Polarkonsult·NTNU, CC BY-NC 4.0) · 파고: MET Norway E39 부이(NLOD/CC BY 3.0 NO). "
+                 "1 Hz 기록의 반복 칸을 빼고 3차 스플라인으로 0.25 s 간격으로 바꾼 뒤 240 s 이동평균(정적 경사)을 뺌 · 부두 정박 구간 제외" if DATA_SHIP=="gunnerus" else
+                 "INS: Thomas & Pina Estany (2020), Zenodo DOI 10.5281/zenodo.3733228, CC BY 4.0. 공개 원자료는 보정되지 않았고 품질검사도 수행되지 않았습니다.")
+      if DATA_SHIP!="gunnerus": st.caption("Hs/Tp: Derkani et al. (2021), Zenodo DOI 10.5281/zenodo.4541564, CC BY 4.0. 선박 Heave 5분 구간과 RAO로 재구성한 해상상태 추정값입니다.")
   else:
       code,label=classify_sea_state(sea["Hs"])
       st.caption(f"가상 조건: {sea_name} · Hs {sea['Hs']:.2f}m · Tp {sea['Tp']:.1f}s · WMO {code if code is not None else '-'} ({label})")
@@ -2574,7 +2600,7 @@ def live_panel():
         if actual_mode:
             st.caption("주의: INS 원자료는 1Hz입니다. 실시간 화면은 50Hz 제어 모델 입력을 위해 선형 보간했으며 실제 고주파 흔들림을 복원하지 않습니다.")
         else:
-            st.caption("가상 파도: PM 스펙트럼 48성분 → 물리 기반 롤·피치 운동방정식(RAO). 계수는 Akademik 제원·실측 롤 주기로 맞췄고, 실선 수조시험 RAO는 아닙니다.")
+            st.caption(f"가상 파도: PM 스펙트럼 48성분 → 물리 기반 롤·피치 운동방정식(RAO). 계수는 {'Gunnerus' if PHYS_SHIP=='gunnerus' else 'Akademik'} 제원·실측 롤 주기로 맞췄고, 실선 수조시험 RAO는 아닙니다.")
     with b:
         st.plotly_chart(sensor_figure(plotted),width="stretch",key="sensor_live")
     st.download_button("현재 구간 시뮬레이션 CSV 저장",df.to_csv(index=False).encode("utf-8-sig"),
@@ -2617,19 +2643,21 @@ with st.expander("📐 계산식 출처와 자체 검증 (발표·질의응답�
                      hide_index=True,width="stretch")
 
 with st.expander("🚢 물리 기반 선박 운동 모델 — 계수·검증·이전 모델과 비교",expanded=False):
-    _co=PHYS_CO; _P=PHYS_P; _M=phys.AKADEMIK_MEASURED
+    _co=PHYS_CO; _P=PHYS_P; _M=_MEAS; _G=(PHYS_SHIP=="gunnerus")
+    _spec_src="shiplab/gunnerus 공개 제원" if _G else "AARI 공식 제원표"
+    st.markdown(f"**현재 선박: {SHIP['name']}**")
     st.markdown("Roll·Pitch를 각각 **(I+A)·φ'' + B·φ' + C·φ = M(t)** 로 풉니다. 파랑 외력 M = C × (유효 파경사)이고, "
                 "선형 방정식이라 파도 성분마다의 정상해를 더하면 정확한 해가 됩니다. 계산 결과(각도·각속도·각가속도)가 "
                 "기존 IMU 모델 → 상보필터 → FF+PD → DS51150 서보 → 상판으로 그대로 들어갑니다.")
     # ① 계수 표
     st.markdown("##### ① 계수와 출처 구분")
-    _rows=[("배수량 Δ",f"{_P['disp_t']:,.0f}","t","제원","AARI 공식 제원표"),
-           ("길이 L · 폭 B · 흘수 T",f"{_P['L']:g} · {_P['B']:g} · {_P['T']:g}","m","제원","AARI 공식 제원표"),
+    _rows=[("배수량 Δ",f"{_P['disp_t']:,.0f}","t","추정" if _G else "제원","경하중량 411.79 t + 재화중량 169 t ≈ 581 t(흘수 2.786 m) → 흘수 2.50 m 환산" if _G else "AARI 공식 제원표"),
+           ("길이 L · 폭 B · 흘수 T",f"{_P['L']:g} · {_P['B']:g} · {_P['T']:g}","m","제원",_spec_src + (" (L = 수선간장)" if _G else "")),
            ("배수 체적 ∇ = Δ/ρ",f"{_co['vol']:,.0f}","m³","계산","ρ = 1025 kg/m³(표준 해수)"),
-           ("GM_T",f"{_P['GM_T']:.2f}","m","실측 역산","실측 롤 주기 13.5 s + IMO IS Code 2.3.4 (T = 2CB/√GM)"),
+           ("GM_T",f"{_P['GM_T']:.2f}","m","실측 역산",f"실측 롤 주기 {_M['roll_period_s']} s + IMO IS Code 2.3.4 (T = 2CB/√GM)"),
            ("C44 = ρg∇·GM_T",f"{_co['C44']:.3e}","N·m/rad","계산","Journée & Massie 6-15쪽"),
            ("I44 = Δ·(kxx·B)²",f"{_co['I44']:.3e}","kg·m²","추정",f"kxx = {_P['kxx_B']:.2f}·B (관례 범위 0.35~0.40B)"),
-           ("A44 부가관성",f"{_co['A44']:.3e} (I44의 {_co['A44']/max(_co['I44'],1):.0%})","kg·m²","실측 역산","총 관성 = C44·(13.5/2π)² 에서 I44를 뺀 값"),
+           ("A44 부가관성",f"{_co['A44']:.3e} (I44의 {_co['A44']/max(_co['I44'],1):.0%})","kg·m²","실측 역산",f"총 관성 = C44·({_M['roll_period_s']}/2π)² 에서 I44를 뺀 값"),
            ("B44 = 2ζ44·√((I+A)·C)",f"{_co['B44']:.3e}","N·m·s/rad","실측 맞춤",f"ζ44 = {_P['zeta44']:.2f} (Hs별 롤 RMS에 맞춤)"),
            ("롤 고유주기",f"{_co['T44']:.2f}","s","계산",f"실측 스펙트럼 첨두 {_M['roll_period_s']} s"),
            ("GM_L ≈ BM_L = CIL·B·L³/∇",f"{_co['GM_L']:.0f}","m","추정",f"CIL = {_P['CIL']} (상자형 1/12보다 작게)"),
@@ -2638,7 +2666,7 @@ with st.expander("🚢 물리 기반 선박 운동 모델 — 계수·검증·�
            ("A55 부가관성",f"{_co['A55']:.3e}","kg·m²","추정",f"I55 × {_P['a55_ratio']:g}"),
            ("B55",f"{_co['B55']:.3e}","N·m·s/rad","실측 맞춤",f"ζ55 = {_P['zeta55']:.2f} (Hs별 피치 RMS에 맞춤)"),
            ("피치 고유주기",f"{_co['T55']:.2f}","s","계산","실측에서는 공진이 보이지 않음(강한 감쇠) — 확인 불가"),
-           ("선속 U",f"{_P['U_kn']:g}","kn","추정","압축 INS 자료에 속도 없음, ACE 순항 속도 가정"),
+           ("선속 U",f"{_P['U_kn']:g}","kn","실측" if _G else "추정","파고가 붙은 구간의 선속 중앙값 0.2 kn (대부분 정점 관측)" if _G else "압축 INS 자료에 속도 없음, ACE 순항 속도 가정"),
            ("IMU 높이 h",f"{_P['imu_h']:g}","m","추정","레버암 가속도 오염 h·φ''")]
     st.dataframe(pd.DataFrame(_rows,columns=["항목","값","단위","구분","근거"]),hide_index=True,width="stretch")
     if any(abs(_P[k]-1.0)>1e-9 for k in ("mult_I","mult_C","mult_B")):
@@ -2656,11 +2684,12 @@ with st.expander("🚢 물리 기반 선박 운동 모델 — 계수·검증·�
     q1.metric(f"롤 고유주기 (실측 {_M['roll_period_s']} s)",f"{_co['T44']:.1f} s")
     q2.metric("자유감쇠 시험 ζ (대수감쇠율)",f"{_zd:.3f}",help=f"감쇠 주기 {_Td:.2f} s. 입력 ζ44 {_co['z44']:.3f}와 같아야 정상")
     q3.metric("긴 파도에서 롤/파경사",f"{_long:.3f}",help="파장이 아주 길면 선박이 수면 기울기를 그대로 따라가야 하므로 1에 가까워야 정상")
-    q4.metric("롤 RMS 평균 오차 (Hs 4구간)",f"{(math.exp(_err)-1)*100:.0f}%",help="실측 30분 블록 중앙값 대비 모델(선속·파향 평균) — 로그 오차의 평균")
+    q4.metric(f"롤 RMS 평균 오차 (Hs {len(_M['rms_by_hs'])}구간)",f"{(math.exp(_err)-1)*100:.0f}%",help="실측 30분 블록 중앙값 대비 모델(선속·파향 평균) — 로그 오차의 평균")
     _cmp=pd.DataFrame([{"Hs 구간(m)":f"{lo:g}~{hi:g}","실측 블록 수":n,"실측 Tp(s)":tpm,"롤 RMS 실측(°)":rm,"롤 RMS 모델(°)":round(r_,2),
                         "피치 RMS 실측(°)":pm,"피치 RMS 모델(°)":round(p_,2)} for ((lo,hi),n,tpm,rm,pm),(r_,p_) in zip(_M["rms_by_hs"],_rp)])
     st.dataframe(_cmp,hide_index=True,width="stretch")
-    st.caption("실측: Akademik INS 30분 블록(평균 경사를 뺀 표준편차)의 중앙값. 모델: 같은 Hs·Tp, 선속 사이드바 값, 파향 0~360° 평균.")
+    st.caption(("실측: Gunnerus 1 Hz 로거 4분 구간(구간 평균을 뺀 RMS)의 중앙값, 파고는 E39 부이 Hm0." if _G else "실측: Akademik INS 30분 블록(평균 경사를 뺀 표준편차)의 중앙값.")
+               + " 모델: 같은 Hs·Tp, 선속 사이드바 값, 파향 0~360° 평균.")
     # ③ RAO와 민감도
     st.markdown("##### ③ 주파수 응답 (관성·복원·감쇠를 바꿨을 때)")
     r1,r2=st.columns([1,1.4])
@@ -2831,7 +2860,7 @@ with st.expander("🌊 WMO 단계별 보정 한계 — 우리 장치는 몇 단�
                    + f" · 주기: Pierson–Moskowitz 완전발달 해역 관계 · 처음 {LIMIT_WARMUP_S:.0f}초(켠 직후 수렴 구간)는 판정에서 뺌"
                    + " · 실선 수조시험 RAO가 아니라 제원·실측 롤 주기로 맞춘 운동방정식 결과입니다.")
 
-    st.markdown("#### ② 실측 항해 데이터 기준 (Akademik INS, WMO 라벨별)")
+    st.markdown(f"#### ② 실측 항해 데이터 기준 ({'Gunnerus 항해 기록' if DATA_SHIP=='gunnerus' and actual_mode else 'Akademik INS'}, WMO 라벨별)")
     if not _pack:
         st.info("실제 항해 모드에서 자동 튜닝 화면의 관찰 구간을 한 번 준비하면(전체 항해 데이터로 자동 최적값 찾기 또는 관찰 구간 준비) 여기서 실측 기준 판정을 할 수 있습니다.")
     else:
@@ -2896,8 +2925,11 @@ with st.expander("🌊 WMO 단계별 보정 한계 — 우리 장치는 몇 단�
 fixed={"tau":tau,"rate":float(rate),"limit":limit,"gyro_noise":gyro_noise,
        "gyro_bias":gyro_bias,"acc_noise":acc_noise,"accel_disturb":accel_disturb,**SERVO}
 current={"ff":ff,"kp":kp,"kd":kd,"alpha":alpha}
-HS_NOTE=("Hs/Tp는 Derkani et al.(2021)이 선박 Heave 5분 구간 스펙트럼과 RAO로 재구성한 추정값이며, "
-         "같은 시각 부표가 직접 측정한 값이 아닙니다.")
+HS_NOTE=(("Hs/Tp는 노르웨이 기상청 E39 부이(Breisundet·Sulafjorden)가 10분마다 직접 측정한 Hm0·Tp입니다. "
+          "배 위치에서 가장 가까운 부이(20 km·15분 이내)를 붙였으므로 배가 실제로 만난 파도와 조금 다를 수 있습니다.")
+         if (actual_mode and DATA_SHIP=="gunnerus") else
+         ("Hs/Tp는 Derkani et al.(2021)이 선박 Heave 5분 구간 스펙트럼과 RAO로 재구성한 추정값이며, "
+          "같은 시각 부표가 직접 측정한 값이 아닙니다."))
 
 
 def fmt_params(p):
@@ -2956,7 +2988,7 @@ if actual_mode:
         if st.session_state.get("tune_pack_key")!=key:
             with st.status("전체 항해 기간에서 관찰 구간 준비 중…",expanded=True) as status:
                 status.write("일별 파일을 전체 기간에서 균등하게 골라 대표 4분 관찰 구간을 추출하고 파랑 라벨을 붙입니다.")
-                pack=make_tuning_windows(archive_path,manifest,wave_df)
+                pack=make_tuning_windows(archive_path,manifest,wave_df,**({"max_per_day":36} if DATA_SHIP=="gunnerus" else {}))
                 status.update(label=f"관찰 구간 {pack['n_windows']}개 준비 완료",state="complete",expanded=False)
             st.session_state["tune_pack"]=pack; st.session_state["tune_pack_key"]=key
         return st.session_state["tune_pack"]

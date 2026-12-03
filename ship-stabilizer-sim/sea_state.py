@@ -55,6 +55,22 @@ AKADEMIK_MEASURED = {
 }
 
 
+# R/V Gunnerus (NTNU, 2006) — shiplab/gunnerus Open Data Set "Main particulars"  [확인]
+# 배수량은 공개값이 없어 추정: 경하중량 411.79 t + 재화중량 169 t(흘수 2.786 m) ≈ 581 t → 흘수 2.50 m에서 벽면 근사로 ≈ 520 t [추정]
+GUNNERUS = {"name": "R/V Gunnerus", "L": 33.90, "B": 9.60, "T": 2.50, "disp_t": 520.0,
+            "source": "shiplab/gunnerus — LOA 36.25 m, Lpp 33.90 m, B 9.60 m, T 2.50 m; 배수량 520 t는 경하중량·재화중량으로 추정"}
+
+# Gunnerus NUC 로거 1 Hz (2023-10-30~11-03) 4분 관찰 구간 분석 결과 [실측]. 파고는 E39 부이 Hm0 (가장 가까운 부이, 20 km·15분 이내)
+GUNNERUS_MEASURED = {
+    "roll_period_s": 6.1,            # 항해 중 롤 스펙트럼 첨두 (256 s 구간 평균 스펙트럼)
+    # Hs 구간 → (구간 수, Tp 중앙값, 롤 RMS 중앙값, 피치 RMS 중앙값) — 구간 평균(정적 경사)을 뺀 값. 부이 파고가 붙은 4분 구간 374개
+    "rms_by_hs": [((0.1, 0.5), 262, 7.3, 0.76, 0.27), ((0.5, 1.25), 112, 7.2, 1.27, 0.65)],
+    "zeta44": 0.12, "zeta55": 0.20,  # [실측 맞춤] calibrate(선속 0 kn) 결과 — 구간 대부분이 정점 관측(선속 중앙값 0.2 kn)
+    "U_kn": 0.0,                     # [실측] 파고가 붙은 구간의 선속 중앙값 0.2 kn
+    "imu_h": 3.0,                    # [추정] 소형선이라 Akademik(5 m)보다 낮게
+}
+
+
 def imo_roll_C(B: float, d: float, L: float) -> float:
     """E4: IMO IS Code 2.3.4 의 계수 C."""
     return 0.373 + 0.023*(B/d) - 0.043*(L/100.0)
@@ -70,11 +86,13 @@ def roll_period_from_gm(GM: float, B: float, d: float, L: float) -> float:
 
 
 # ----------------------------------------------------------------------------- 물리 계수
-def default_params(ship: dict = AKADEMIK) -> dict:
-    """기본 물리 계수와 각 값의 출처 구분. 모든 '추정' 값은 사이드바에서 바꿀 수 있다."""
+def default_params(ship: dict = AKADEMIK, measured: dict | None = None) -> dict:
+    """기본 물리 계수와 각 값의 출처 구분. 모든 '추정' 값은 사이드바에서 바꿀 수 있다.
+    ship·measured를 주면 그 배의 제원·실측 롤 주기·맞춘 감쇠로 바꾼다 (기본은 Akademik)."""
+    measured = measured or AKADEMIK_MEASURED
     L, B, T = ship["L"], ship["B"], ship["T"]
-    GM_T = gm_from_roll_period(AKADEMIK_MEASURED["roll_period_s"], B, T, L)
-    return {
+    GM_T = gm_from_roll_period(measured["roll_period_s"], B, T, L)
+    p = {
         "L": L, "B": B, "T": T, "disp_t": ship["disp_t"],
         "GM_T": round(GM_T, 3),      # [실측 역산] 롤 주기 13.5 s + IMO 식 → 약 1.71 m
         "kxx_B": 0.35,               # [추정] 롤 관성반경/폭. 0.35~0.40B가 흔히 쓰이는 범위 (부가관성 제외 건조 관성)
@@ -88,7 +106,13 @@ def default_params(ship: dict = AKADEMIK) -> dict:
                                      #        (선속 0 으로 맞추면 롤 RMS 가 실측의 1/2~1/3 → 실측 롤 13.5 s 공진은 만남 주파수 효과로 설명됨)
         "imu_h": 5.0,                # [추정] IMU 설치 높이(롤·피치 중심 위, m) → 레버암 가속도 오염
         "mult_I": 1.0, "mult_C": 1.0, "mult_B": 1.0,   # 민감도 시험용 배율 (관성, 복원, 감쇠)
+        "T_roll": measured["roll_period_s"],             # [실측] 롤 고유주기 — 부가관성을 이 주기에 맞춘다
+        "ship_name": ship.get("name", ""),
     }
+    for k in ("zeta44", "zeta55", "U_kn", "imu_h"):  # 배마다 다른 값 (있으면 덮어씀)
+        if k in measured:
+            p[k] = measured[k]
+    return p
 
 
 def coefficients(p: dict) -> dict:
@@ -100,7 +124,7 @@ def coefficients(p: dict) -> dict:
     I44 = mass*(p["kxx_B"]*B)**2                   # [계산 ← 추정 kxx]
     C44 = RHO*G*vol*p["GM_T"]                      # E2  [계산]
     if p.get("a44_ratio") is None:                 # 실측 롤 주기를 맞추는 부가관성 (총 관성 = C44·(T/2π)²)
-        tot44 = C44*(AKADEMIK_MEASURED["roll_period_s"]/(2*math.pi))**2
+        tot44 = C44*(p.get("T_roll", AKADEMIK_MEASURED["roll_period_s"])/(2*math.pi))**2
         A44 = max(tot44 - I44, 0.0)
     else:
         A44 = p["a44_ratio"]*I44

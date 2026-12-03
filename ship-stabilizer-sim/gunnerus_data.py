@@ -195,3 +195,117 @@ def roll_period(data_dir: str = DATA_DIR, min_sog: float = 0.3) -> float:
         return float("nan")
     fr = np.fft.rfftfreq(256, 1.0); m = np.mean(specs, axis=0); band = (fr > 1 / 30) & (fr < 0.45)
     return float(1.0 / fr[band][np.argmax(m[band])])
+
+
+# ----------------------------------------------------------------------------- 실제 항해 모드용 데이터 소스
+REPLAY_DT = 0.25        # s — 1 Hz 기록을 3차 스플라인으로 이어 4 Hz로 재생 (롤 주기 6 s라 1 Hz 직선 보간은 꼭짓점을 깎음)
+HEEL_WINDOW_S = 240     # s — 이 길이의 이동 평균을 빼서 정적 경사(적재·선회)를 없앰
+
+
+class GunnerusSource:
+    """app.py의 CompactSource와 같은 모양(members / read_daily / manifest / signature)으로 Gunnerus 기록을 내준다."""
+    kind = "gunnerus"
+
+    def __init__(self, data_dir: str = DATA_DIR):
+        self.dir = data_dir
+        self._days = {name: df for name, df in iter_days(data_dir)}
+        self._cache = {}
+        self._manifest = None
+
+    def members(self) -> list[str]:
+        return sorted(self._days)
+
+    def signature(self) -> str:
+        p = os.path.join(self.dir, COMPACT)
+        return f"gunnerus|{os.path.getsize(p) if os.path.exists(p) else 0}|{len(self._days)}"
+
+    def read_daily(self, member: str) -> pd.DataFrame:
+        if member in self._cache:
+            return self._cache[member]
+        from scipy.interpolate import CubicSpline
+        d = self._days[member].reset_index(drop=True)
+        roll = d["roll"].to_numpy(float); pitch = d["pitch"].to_numpy(float)
+        sog = d["sog"].to_numpy(float) if "sog" in d else np.zeros(len(d))
+        ok = np.isfinite(roll) & np.isfinite(pitch)
+        # 부두 구간 제외: 4분 동안 거의 안 움직이고(속도 < 0.3 kn) 롤도 거의 없음(표준편차 < 0.15°)
+        s_sog = pd.Series(sog).rolling(240, center=True, min_periods=60).median().to_numpy()
+        s_std = pd.Series(np.where(ok, roll, np.nan)).rolling(240, center=True, min_periods=60).std().to_numpy()
+        quay = (np.nan_to_num(s_sog, nan=0.0) < 0.3) & (np.nan_to_num(s_std, nan=0.0) < 0.15)
+        ok &= ~quay
+        t0 = d["timestamp"].iloc[0]
+        parts = []
+        idx = np.flatnonzero(ok)
+        if len(idx):
+            breaks = np.flatnonzero(np.diff(idx) > 1)
+            runs = np.split(idx, breaks + 1)
+            for r in runs:
+                if len(r) < 120:
+                    continue
+                x = r.astype(float)
+                xs = np.arange(x[0], x[-1] + 1e-9, REPLAY_DT)
+                cols = {}
+                for name, v in (("ship_roll", roll[r]), ("ship_pitch", pitch[r])):
+                    v = v.copy(); v[np.r_[False, np.diff(v) == 0]] = np.nan      # 값이 바뀔 때만 기록 → 반복 칸 제외
+                    g = np.isfinite(v)
+                    y = CubicSpline(x[g], v[g])(xs) if g.sum() >= 4 else np.interp(xs, x, roll[r] if name == "ship_roll" else pitch[r])
+                    win = int(HEEL_WINDOW_S / REPLAY_DT)
+                    y = y - pd.Series(y).rolling(win, center=True, min_periods=1).mean().to_numpy()
+                    cols[name] = y
+                ts = t0 + pd.to_timedelta(xs, unit="s")
+                parts.append(pd.DataFrame({"timestamp": ts, **cols}))
+        out = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["timestamp", "ship_roll", "ship_pitch"])
+        out["timestamp"] = pd.to_datetime(out["timestamp"]).dt.tz_localize("UTC")
+        nan = np.full(len(out), np.nan)
+        for c in ("heading", "north_speed", "east_speed", "vertical_speed"):
+            out[c] = nan
+        self._cache[member] = out
+        return out
+
+    def manifest(self) -> list[dict]:
+        """app.split_continuous와 같은 규칙(간격 > max(2.5 s, 중앙 간격×3)이면 끊음, 10행 이상)으로 연속 구간 목록을 만든다."""
+        if self._manifest is not None:
+            return self._manifest
+        man = []
+        for member in self.members():
+            df = self.read_daily(member)
+            if len(df) < 10:
+                continue
+            base = pd.Timestamp("1970-01-01", tz="UTC")
+            ts = ((df["timestamp"] - base) / pd.Timedelta(seconds=1)).to_numpy(float)
+            dt = np.diff(ts); pos = dt[dt > 0]
+            med = float(np.median(pos)) if len(pos) else 1.0
+            gap = max(2.5, med * 3.0)
+            cuts = np.where(dt > gap)[0] + 1
+            bounds = np.r_[0, cuts, len(df)]
+            k = 0
+            for a, b in zip(bounds[:-1], bounds[1:]):
+                if b - a >= 10:
+                    man.append({"member": member, "segment_index": k,
+                                "start": df["timestamp"].iloc[a].isoformat(), "end": df["timestamp"].iloc[b - 1].isoformat(),
+                                "rows": int(b - a), "duration_s": float(ts[b - 1] - ts[a]), "median_dt": med})
+                    k += 1
+        man.sort(key=lambda x: (x["start"], x["member"], x["segment_index"]))
+        self._manifest = man
+        return man
+
+    def wave_df(self) -> pd.DataFrame:
+        """1분 간격 파랑 표: 그 시각 배 위치에서 가장 가까운 부이(20 km·15분 이내)의 Hm0·Tp."""
+        buoys = load_buoys(self.dir)
+        if buoys is None:
+            return pd.DataFrame(columns=["timestamp", "Hs", "Tp"])
+        ship = pd.concat([d.set_index("timestamp")[["lat", "lon"]].resample("1min").median().dropna()
+                          for d in self._days.values()]).reset_index().sort_values("timestamp")
+        best = None
+        for name, g in buoys.groupby("buoy"):
+            g = g.sort_values("time")[["time", "latitude", "longitude", "Hm0", "Tp"]]
+            m = pd.merge_asof(ship, g, left_on="timestamp", right_on="time", direction="nearest",
+                              tolerance=pd.Timedelta(minutes=BUOY_MAX_MIN))
+            la1, lo1, la2, lo2 = (np.radians(m[c].to_numpy(float)) for c in ("lat", "lon", "latitude", "longitude"))
+            a = np.sin((la2 - la1) / 2) ** 2 + np.cos(la1) * np.cos(la2) * np.sin((lo2 - lo1) / 2) ** 2
+            km = 2 * 6371.0 * np.arcsin(np.sqrt(np.clip(a, 0, 1)))
+            km[~np.isfinite(km) | (km > BUOY_MAX_KM)] = np.inf
+            cur = pd.DataFrame({"timestamp": m["timestamp"], "Hs": m["Hm0"], "Tp": m["Tp"], "km": km})
+            best = cur if best is None else cur.where(cur["km"] < best["km"], best)
+        out = best[np.isfinite(best["km"])][["timestamp", "Hs", "Tp"]].copy()
+        out["timestamp"] = pd.to_datetime(out["timestamp"]).dt.tz_localize("UTC")
+        return out.sort_values("timestamp").reset_index(drop=True)
